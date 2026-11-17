@@ -114,18 +114,27 @@ jobs:
         working-directory: repo
         continue-on-error: true
 
-      - name: Set versionChannel=release in appBuildInfo.json
+      - name: Sync version info into appBuildInfo.json
+        env:
+          VERSION_NAME: ${{ inputs.version_name }}
+          VERSION_CODE: ${{ inputs.version_code }}
         run: |
-          python3 -c "
-          import json
+          python3 - <<'PY'
+          import json, os
           p = 'src/config/appBuildInfo.json'
           with open(p, 'r', encoding='utf-8') as f:
               d = json.load(f)
+          version_name = str(os.environ['VERSION_NAME']).strip()
+          version_code = str(os.environ['VERSION_CODE']).strip()
           d['versionChannel'] = 'release'
+          d['baseVersion'] = version_name
+          d['versionCode'] = version_code
+          d['versionPrefix'] = 'v-'
+          d['displayVersion'] = 'v-' + version_name
           with open(p, 'w', encoding='utf-8') as f:
               json.dump(d, f, indent=2)
-          print('versionChannel=release')
-          "
+          print('displayVersion=' + d['displayVersion'] + ', versionCode=' + d['versionCode'])
+          PY
         working-directory: repo
 
       - name: Build Uni-app App resources
