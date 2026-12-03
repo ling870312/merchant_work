@@ -691,13 +691,15 @@ jobs:
           if [ -n "${IOS_JPUSH_APP_KEY:-}" ]; then
             echo "--- 验证极光推送集成 ---"
             grep -q "JlyPushModule.m" "$PROJ" || { echo "::error::JlyPushModule.m 未加入 Xcode 编译源"; exit 1; }
-            grep -q "JPush.framework" "$PROJ" || { echo "::error::JPush.framework 未链接"; exit 1; }
-            grep -q "JCore.framework" "$PROJ" || { echo "::error::JCore.framework 未链接"; exit 1; }
-            for fw in JPush JCore; do
-              [ -f "sdk-root/HBuilder-Hello/HBuilder-Hello/PlugIns/JPush/$fw.framework/$fw" ] \
-                || { echo "::error::$fw.framework 主体文件缺失，极光 SDK 未就位"; exit 1; }
+            # 极光 5.x 起只发 library 型 xcframework，工程里链接的是 slice 内的静态库（不是 .framework）
+            grep -q "libJPush.a" "$PROJ" || { echo "::error::libJPush.a 未链接"; exit 1; }
+            grep -q "libJCore.a" "$PROJ" || { echo "::error::libJCore.a 未链接"; exit 1; }
+            grep -q "JPushSwiftBridge.swift" "$PROJ" || { echo "::error::Swift 桥接文件未加入编译（极光 6.2.1+ 含 Swift 符号）"; exit 1; }
+            for lib in 'jpush-ios-*.xcframework/ios-arm64/libJPush.a' 'jcore*-ios-*.xcframework/ios-arm64/libJCore.a'; do
+              ls sdk-root/HBuilder-Hello/HBuilder-Hello/PlugIns/JPush/$lib >/dev/null 2>&1 \
+                || { echo "::error::$lib 缺失，极光 SDK 未就位"; exit 1; }
             done
-            echo "✅ 极光推送已集成（JlyPush 源码 + JPush/JCore）"
+            echo "✅ 极光推送已集成（JlyPush 源码 + 静态库 + Swift 桥接）"
           else
             echo "iOS 推送未启用（渠道无 jpushAppKey），跳过 JlyPush 校验"
           fi
