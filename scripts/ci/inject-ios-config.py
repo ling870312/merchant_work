@@ -10,10 +10,12 @@
 - 清理损坏的隐私键并补齐用途说明（保留 SDK 自带的其它隐私键）
 - UISupportedInterfaceOrientations（放开竖屏 + 横屏，监控播放器需要）
 - UIDeviceFamily=[1]（仅 iPhone，不声明 iPad 支持，避免 iPadOS 启动崩溃）
+- JPUSH_APP_KEY / JPUSH_CHANNEL / JPUSH_APS_PRODUCTION（极光推送，JlyPushModule 从 Info.plist 读取）
 
 用法: python3 inject-ios-config.py <Info.plist 路径> \
         --appkey <key> --display-name <name> --bundle-id <id> \
-        --version-name <ver> --version-code <code>
+        --version-name <ver> --version-code <code> \
+        [--jpush-app-key <key> --jpush-channel <channel> --jpush-aps-production true|false]
 """
 import plistlib
 import re
@@ -29,6 +31,10 @@ def main():
     parser.add_argument('--bundle-id', required=True, help='CFBundleIdentifier')
     parser.add_argument('--version-name', required=True, help='CFBundleShortVersionString')
     parser.add_argument('--version-code', required=True, help='CFBundleVersion')
+    parser.add_argument('--jpush-app-key', default='', help='极光 AppKey（空则不下发推送配置）')
+    parser.add_argument('--jpush-channel', default='', help='极光渠道名（缺失时用 developer-default）')
+    parser.add_argument('--jpush-aps-production', default='true', choices=['true', 'false'],
+                        help='APNs 环境：App Store / Ad Hoc 传 true，Debug 传 false')
     args = parser.parse_args()
 
     with open(args.plist, 'rb') as f:
@@ -109,6 +115,19 @@ def main():
     pl['UIDeviceFamily'] = [1]
     print('UISupportedInterfaceOrientations=' + ','.join(pl['UISupportedInterfaceOrientations']))
     print('UIDeviceFamily=' + str(pl['UIDeviceFamily']) + ' (iPhone only, no iPad)')
+
+    # 8. 极光推送配置（AppKey 与 Android 共用同一极光应用）
+    #    未配置时显式删除旧键，避免复用缓存工程时把上个渠道的 AppKey 带进包里。
+    if args.jpush_app_key:
+        pl['JPUSH_APP_KEY'] = args.jpush_app_key
+        pl['JPUSH_CHANNEL'] = args.jpush_channel or 'developer-default'
+        pl['JPUSH_APS_PRODUCTION'] = args.jpush_aps_production == 'true'
+        print(f"JPUSH_APP_KEY={args.jpush_app_key[:8]}…（长度 {len(args.jpush_app_key)}）")
+        print(f"JPUSH_CHANNEL={pl['JPUSH_CHANNEL']} JPUSH_APS_PRODUCTION={pl['JPUSH_APS_PRODUCTION']}")
+    else:
+        for key in ('JPUSH_APP_KEY', 'JPUSH_CHANNEL', 'JPUSH_APS_PRODUCTION'):
+            if pl.pop(key, None) is not None:
+                print(f'已移除 {key}（渠道未配置推送）')
 
     with open(args.plist, 'wb') as f:
         plistlib.dump(pl, f)

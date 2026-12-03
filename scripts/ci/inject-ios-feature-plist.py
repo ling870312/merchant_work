@@ -28,6 +28,11 @@ PLUGINS = {
         'class': ['DMMonitorPlayerView'],
         'type': 'component',
     },
+    # 极光推送桥接（真实注册表是 Info.plist 的 dcloud_uniplugins，这里同步一份）。
+    'Jly-JPush': {
+        'class': ['JlyPushModule'],
+        'type': 'module',
+    },
 }
 
 # feature.plist 在不同 SDK 版本/解压层级下的候选相对路径。

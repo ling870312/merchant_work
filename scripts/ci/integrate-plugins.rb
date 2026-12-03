@@ -44,6 +44,86 @@ mon.path = 'DoorMasterMonitorPlayer'
 n = add_sources(mon, 'HBuilder-Hello/HBuilder-Hello/PlugIns/DoorMasterMonitorPlayer', target)
 puts "Monitor-Player: #{n} 个源文件加入编译"
 
+# 1.6) Jly-JPush：极光推送桥接（源码 + 极光 SDK）。
+# 仅当渠道配置了极光 AppKey 时集成：未开通 iOS 推送的渠道（rongyifu /
+# xinglianyun）保持与原构建完全一致，不引入极光 SDK 依赖（缺 SDK 也不会中止）。
+jpush_enabled = !ENV['IOS_JPUSH_APP_KEY'].to_s.strip.empty?
+push_src_rel = 'HBuilder-Hello/HBuilder-Hello/PlugIns/JlyPush'
+jpush_sdk_rel = 'HBuilder-Hello/HBuilder-Hello/PlugIns/JPush'
+jpush_dynamic = []
+jpush_sdk = {}
+if jpush_enabled
+  abort "!! 未找到 JlyPush 源码目录: #{push_src_rel}" unless File.directory?(push_src_rel)
+
+  push = plugins.find_subpath('JlyPush', true)
+  push.path = 'JlyPush'
+  pn = add_sources(push, push_src_rel, target)
+  puts "JlyPush: #{pn} 个源文件加入编译"
+  module_added = push.files.any? { |f| File.basename(f.path.to_s) == 'JlyPushModule.m' }
+  abort '!! JlyPushModule.m 未加入编译（swizzling 与 JS 桥接会全部失效）' if pn.zero? && !module_added
+
+  jpush_group = plugins.find_subpath('JPush', true)
+  jpush_group.path = 'JPush'
+  # 极光 5.x 起官方只发 xcframework，且是 library 型（不是 framework 型）：
+  #   <name>.xcframework/Info.plist 里 LibraryPath=libJPush.a / HeadersPath=Headers
+  #   <name>.xcframework/ios-arm64/{libJPush.a, Headers/, JPush.swiftmodule/}
+  # 因此不能按 <name>.framework 引用，只能直接链接 device slice 里的 .a，
+  # 并把 slice/Headers 加进 HEADER_SEARCH_PATHS（插件按 #import <JPUSHService.h> 引入）。
+  { 'JPush' => ['jpush-ios-*.xcframework', 'libJPush.a'],
+    'JCore' => ['jcore*-ios-*.xcframework', 'libJCore.a'] }.each do |name, (pattern, lib_name)|
+    found = Dir.glob(File.join(jpush_sdk_rel, '**', pattern)).first
+    abort "!! 缺少 #{pattern}（极光 iOS SDK 未下载或解压失败，目录 #{jpush_sdk_rel}）" if found.nil?
+
+    base = File.basename(found)                     # jpush-ios-6.3.0.xcframework
+    slice_rel = File.join(base, 'ios-arm64')        # archive 只出 arm64，只需设备切片
+    lib_rel = File.join(slice_rel, lib_name)
+    lib_full = File.join(jpush_sdk_rel, lib_rel)
+    abort "!! #{base} 缺少设备切片 #{lib_rel}（资产不完整）" unless File.file?(lib_full)
+
+    ref = jpush_group.files.find { |x| x.path == lib_rel } || jpush_group.new_file(lib_rel)
+    unless target.frameworks_build_phase.files.any? { |bf| bf.file_ref == ref }
+      target.frameworks_build_phase.add_file_reference(ref)
+    end
+
+    headers_rel = "$(SRCROOT)/#{jpush_sdk_rel.sub(%r{\AHBuilder-Hello/}, '')}/#{slice_rel}/Headers"
+    jpush_sdk[name] = { xcframework: base, slice: File.join(jpush_sdk_rel, slice_rel), headers: headers_rel }
+
+    # 静态库（ar archive）：只 Link 不 Embed，嵌进 IPA 会让 App Store Connect 报 INVALID_BINARY。
+    jpush_dynamic << ref if `file -b "#{lib_full}" 2>/dev/null`.include?('dynamically linked')
+  end
+  puts "JPush: #{jpush_sdk.values.map { |v| v[:xcframework] }.join(' + ')} 已链接（动态库 #{jpush_dynamic.size} 个）"
+
+  # 极光 6.2.1+ 的静态库里含 Swift 代码（libJPush.a 内的 swiftCompatibility* 符号），
+  # 纯 ObjC 宿主直接链接会报 Undefined symbols: swiftCompatibilityConcurrency 等。
+  # 官方给的口径是给 target 加一个空 Swift 文件 + SWIFT_VERSION，让链接器带上 Swift 运行时。
+  swift_bridge_rel = File.join(jpush_sdk_rel, 'JPushSwiftBridge.swift')
+  File.write(swift_bridge_rel, "// 极光 SDK Swift 运行时桥接，内容空即可，勿删。\nimport Foundation\n")
+  swift_ref = jpush_group.files.find { |f| File.basename(f.path.to_s) == 'JPushSwiftBridge.swift' } ||
+              jpush_group.new_file('JPushSwiftBridge.swift')
+  unless target.source_build_phase.files.any? { |bf| bf.file_ref == swift_ref }
+    target.source_build_phase.add_file_reference(swift_ref)
+  end
+  puts 'JPush: 已加入空 Swift 桥接文件（规避 Swift 运行时未定义符号）'
+else
+  puts 'Jly-JPush: 渠道未配置 IOS_JPUSH_APP_KEY，跳过推送插件集成'
+end
+
+jpush_dynamic.each do |ref|
+  embed_phase = target.copy_files_build_phases.find do |p|
+    p.name.to_s == 'Embed Frameworks' || p.dst_subfolder_spec.to_s == '10'
+  end
+  if embed_phase.nil?
+    embed_phase = target.new_copy_files_build_phase('Embed Frameworks')
+    embed_phase.dst_subfolder_spec = '10'
+  end
+  next if embed_phase.files.any? { |bf| bf.file_ref == ref }
+  added_file = embed_phase.add_file_reference(ref)
+  added_file = added_file.first if added_file.is_a?(Array)
+  if added_file.respond_to?(:settings=)
+    added_file.settings = { 'ATTRIBUTES' => ['CodeSignOnCopy', 'RemoveHeadersOnCopy'] }
+  end
+end
+
 # 1.2) ATT 屏蔽：SDK 启动会请求跟踪授权，App 不做追踪，
 # Info.plist 已删除 NSUserTrackingUsageDescription（否则无法提交审核），
 # 这里把请求固定为「拒绝」，避免系统以隐私违规终止进程。
@@ -129,7 +209,12 @@ end
 puts 'TRTC 已禁用（暂不使用），未集成 framework'
 
 # 3) 补系统库 AVKit/QuartzCore（工程已链 AVFoundation/CoreMedia/libresolv/libc++/Accelerate）
-%w[AVKit QuartzCore].each do |fw|
+# 开通 iOS 推送时再补极光依赖的系统库（静态库里引用了这些符号）。
+system_frameworks = %w[AVKit QuartzCore]
+if jpush_enabled
+  system_frameworks += %w[UserNotifications CoreTelephony SystemConfiguration CFNetwork Security]
+end
+system_frameworks.each do |fw|
   exists = target.frameworks_build_phase.files.any? do |bf|
     bf.file_ref && bf.file_ref.display_name == "#{fw}.framework"
   end
@@ -234,6 +319,15 @@ end
 framework_search = []
 framework_search << '$(SRCROOT)/HBuilder-Hello/PlugIns/MobileVLCKit' if vlc_xcframework
 
+# 极光 xcframework 是 library 型，头文件在 device slice 的 Headers/ 下；
+# 插件源码按 #import <JPUSHService.h> 引入，需把 slice/Headers 加入搜索路径。
+if jpush_enabled && jpush_sdk['JPush']
+  jpush_sdk.each_value do |sdk|
+    header_search << sdk[:headers] if File.directory?(File.join(sdk[:slice], 'Headers'))
+  end
+  puts "极光头文件: HEADER_SEARCH_PATHS += #{jpush_sdk.values.map { |sdk| sdk[:headers] }.inspect}"
+end
+
 target.build_configurations.each do |c|
   # Xcode 26 最低支持的 iOS 部署目标为 15.0（低于此值 xcodebuild 会直接报错）
   c.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
@@ -254,6 +348,17 @@ target.build_configurations.each do |c|
     fsp = fsp.is_a?(Array) ? fsp.dup : [fsp]
     fsp |= framework_search
     c.build_settings['FRAMEWORK_SEARCH_PATHS'] = fsp
+  end
+
+  # 极光静态库需要 -ObjC（加载 category/类）与 zlib、resolv 系统库。
+  if jpush_enabled
+    ldflags = c.build_settings['OTHER_LDFLAGS'] || ['$(inherited)']
+    ldflags = ldflags.is_a?(Array) ? ldflags.dup : [ldflags]
+    ldflags |= %w[-ObjC -lz -lresolv]
+    c.build_settings['OTHER_LDFLAGS'] = ldflags
+    # 工程里有空 Swift 桥接文件，必须有 SWIFT_VERSION，否则 xcodebuild 直接报错。
+    # 宿主原本没有 Swift 代码，这里仅在未设置时补默认值。
+    c.build_settings['SWIFT_VERSION'] = '5.0' if c.build_settings['SWIFT_VERSION'].to_s.empty?
   end
 end
 
