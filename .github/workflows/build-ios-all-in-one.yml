@@ -1386,6 +1386,9 @@ jobs:
           ASC_API_KEY_P8: ${{ secrets[format('ASC_API_KEY_P8_{0}', inputs.oem_channel)] }}
         run: |
           set -eu
+          # altool 输出要截断，但管道会让退出码变成 tail 的 0；
+          # 不开 pipefail 时版本被 ASC 拒绝（409）也会冒充上传成功。
+          set -o pipefail
           if [ -z "$ASC_API_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ] || [ -z "$ASC_API_KEY_P8" ]; then
             echo "::error::启用了 upload_to_asc 但未配置渠道 ${{ inputs.oem_channel }} 的 ASC_API_KEY_ID / ASC_ISSUER_ID / ASC_API_KEY_P8 Secret"
             exit 1
@@ -1404,6 +1407,7 @@ jobs:
           xcrun altool --upload-app -f "$IPA" -t ios \
             --apiKey "$ASC_API_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" \
             --verbose 2>&1 | tail -40
+          echo "✅ IPA 已上传 App Store Connect（altool 退出码 0）"
 
       - name: Upload IPA artifacts
         if: ${{ inputs.upload_ipa_artifact == true }}
