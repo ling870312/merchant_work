@@ -212,7 +212,10 @@ puts 'TRTC 已禁用（暂不使用），未集成 framework'
 # 开通 iOS 推送时再补极光依赖的系统库（静态库里引用了这些符号）。
 system_frameworks = %w[AVKit QuartzCore]
 if jpush_enabled
-  system_frameworks += %w[UserNotifications CoreTelephony SystemConfiguration CFNetwork Security]
+  # 静态库符号实测（nm/strings 扫 slice 内 .a）：libJPush.a 引用 CLLocationManager、
+  # WKWebView、SecItem*；libJCore.a 引用 CLLocationManager、CTTelephonyNetworkInfo、
+  # SCNetworkReachability。缺哪个就会在 link 阶段 undefined symbol。
+  system_frameworks += %w[UserNotifications CoreTelephony SystemConfiguration CFNetwork Security CoreLocation WebKit]
 end
 system_frameworks.each do |fw|
   exists = target.frameworks_build_phase.files.any? do |bf|
