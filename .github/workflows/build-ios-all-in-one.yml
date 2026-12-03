@@ -324,8 +324,16 @@ jobs:
 
           fail = False
           for pid, cfg in nps.items():
+              info = (cfg or {}).get('__plugin_info__') or {}
+              platforms = str(info.get('platforms') or '')
               ios = (cfg or {}).get('ios') or {}
               plugins = ios.get('plugins') or []
+              # 纯 Android 插件（platforms 明确声明且不含 iOS、也没写 ios 段）不参与
+              # iOS 校验，例如 Jly-JPush：iOS 端由 requireNativePlugin 的 try/catch 安全降级。
+              # platforms 未声明的插件仍按原规则强校验，避免放宽真正的 iOS 插件漏检。
+              if platforms and 'ios' not in platforms.lower() and not plugins:
+                  print(f'跳过 {pid}: 非 iOS 插件（platforms={platforms}），不参与 iOS 校验')
+                  continue
               print(f'插件 {pid}: integrateType={ios.get("integrateType")} 声明 {len(plugins)} 个条目')
               if not plugins:
                   print(f'::error::{pid} 的 ios.plugins 为空，运行时无法解析'); fail = True; continue
