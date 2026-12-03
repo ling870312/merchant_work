@@ -85,8 +85,10 @@ if jpush_enabled
       target.frameworks_build_phase.add_file_reference(ref)
     end
 
-    headers_rel = "$(SRCROOT)/#{jpush_sdk_rel.sub(%r{\AHBuilder-Hello/}, '')}/#{slice_rel}/Headers"
-    jpush_sdk[name] = { xcframework: base, slice: File.join(jpush_sdk_rel, slice_rel), headers: headers_rel }
+    slice_path = "$(SRCROOT)/#{jpush_sdk_rel.sub(%r{\AHBuilder-Hello/}, '')}/#{slice_rel}"
+    headers_rel = "#{slice_path}/Headers"
+    jpush_sdk[name] = { xcframework: base, slice: File.join(jpush_sdk_rel, slice_rel),
+                        slice_path: slice_path, headers: headers_rel }
 
     # 静态库（ar archive）：只 Link 不 Embed，嵌进 IPA 会让 App Store Connect 报 INVALID_BINARY。
     jpush_dynamic << ref if `file -b "#{lib_full}" 2>/dev/null`.include?('dynamically linked')
@@ -331,6 +333,14 @@ if jpush_enabled && jpush_sdk['JPush']
   puts "极光头文件: HEADER_SEARCH_PATHS += #{jpush_sdk.values.map { |sdk| sdk[:headers] }.inspect}"
 end
 
+# DCloud 离线打包模板的 OTHER_LDFLAGS 里预置了 -lJPush / -lJCore（可选模块占位），
+# 不把设备切片目录加进 LIBRARY_SEARCH_PATHS 会报 ld: library 'JPush' not found。
+library_search = []
+if jpush_enabled && jpush_sdk['JPush']
+  library_search = jpush_sdk.values.map { |sdk| sdk[:slice_path] }
+  puts "极光静态库: LIBRARY_SEARCH_PATHS += #{library_search.inspect}"
+end
+
 target.build_configurations.each do |c|
   # Xcode 26 最低支持的 iOS 部署目标为 15.0（低于此值 xcodebuild 会直接报错）
   c.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
@@ -351,6 +361,13 @@ target.build_configurations.each do |c|
     fsp = fsp.is_a?(Array) ? fsp.dup : [fsp]
     fsp |= framework_search
     c.build_settings['FRAMEWORK_SEARCH_PATHS'] = fsp
+  end
+
+  unless library_search.empty?
+    lsp = c.build_settings['LIBRARY_SEARCH_PATHS'] || ['$(inherited)']
+    lsp = lsp.is_a?(Array) ? lsp.dup : [lsp]
+    lsp |= library_search
+    c.build_settings['LIBRARY_SEARCH_PATHS'] = lsp
   end
 
   # 极光静态库需要 -ObjC（加载 category/类）与 zlib、resolv 系统库。
