@@ -90,6 +90,11 @@ on:
         required: false
         type: boolean
         default: false
+      require_push:
+        description: '强制要求产物携带推送权限 aps-environment（false 时仅告警）'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -771,6 +776,7 @@ jobs:
           IOS_P12_PASSWORD: ${{ secrets[format('IOS_P12_PASSWORD_{0}', inputs.oem_channel)] }}
           IOS_MOBILEPROVISION_BASE64: ${{ secrets[format('IOS_MOBILEPROVISION_BASE64_{0}', inputs.oem_channel)] }}
           IOS_TEAM_ID: ${{ secrets[format('IOS_TEAM_ID_{0}', inputs.oem_channel)] }}
+          REQUIRE_PUSH: ${{ inputs.require_push }}
         run: |
           set -eu
           CHANNEL="${{ inputs.oem_channel }}"
@@ -810,6 +816,76 @@ jobs:
           else
             echo "::error::未能提取 Ad Hoc Profile UUID"
             exit 1
+          fi
+        shell: bash
+
+      # -----------------------------------------------------------------------
+      # 阶段 6.5：注入推送权限（aps-environment）
+      #
+      # 描述文件里存在 aps-environment 不等于产物有该权限：手工签名必须显式传
+      # CODE_SIGN_ENTITLEMENTS，否则 IPA 内 entitlements 为空、收不到远程推送。
+      # 权限值取自描述文件实际值（production/sandbox），不硬编码，避免与授予
+      # 不一致导致导出阶段签名失败。
+      # -----------------------------------------------------------------------
+      - name: Inject iOS entitlements (aps-environment)
+        env:
+          REQUIRE_PUSH: ${{ inputs.require_push }}
+        run: |
+          set -eu
+          ENT_DIR="sdk-root/HBuilder-Hello/HBuilder-Hello"
+          [ -d "$ENT_DIR" ] || { echo "::error::工程源码目录不存在: $ENT_DIR"; exit 1; }
+          read_aps() {
+            local uuid="$1"
+            [ -n "$uuid" ] || { printf ''; return 0; }
+            local f="$HOME/Library/MobileDevice/Provisioning Profiles/$uuid.mobileprovision"
+            [ -f "$f" ] || { printf ''; return 0; }
+            local plist
+            plist="$(/usr/bin/security cms -D -i "$f" 2>/dev/null || true)"
+            printf '%s' "$plist" | /usr/libexec/PlistBuddy -c 'Print Entitlements:aps-environment' /dev/stdin 2>/dev/null || printf ''
+          }
+          APPSTORE_APS="$(read_aps "${PROFILE_UUID:-}")"
+          ADHOC_APS="$(read_aps "${PROFILE_UUID_ADHOC:-}")"
+          echo "描述文件权限: app-store=${APPSTORE_APS:-<无>} ad-hoc=${ADHOC_APS:-<无>}"
+
+          if [ -n "$APPSTORE_APS" ]; then
+            cat > "$ENT_DIR/HBuilder-Hello.entitlements" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>aps-environment</key>
+            <string>${APPSTORE_APS}</string>
+          </dict>
+          </plist>
+          EOF
+            echo "ENTITLEMENTS_APPSTORE=HBuilder-Hello/HBuilder-Hello.entitlements" >> "$GITHUB_ENV"
+            echo "✅ App Store entitlements 已生成（aps-environment=${APPSTORE_APS}）"
+          else
+            echo "ENTITLEMENTS_APPSTORE=" >> "$GITHUB_ENV"
+            if [ "$REQUIRE_PUSH" = "true" ]; then
+              echo "::error::App Store 描述文件未授予 aps-environment，require_push=true 拒绝出包"
+              echo "::error::请在 Apple Developer → Identifiers 为 App ID 开启 Push Notifications，重新生成描述文件（Name 须与 profileSpecifier 一致）并更新 Secret"
+              exit 1
+            fi
+            echo "::warning::App Store 描述文件未授予 aps-environment，产物将不含推送权限（require_push=false 仅告警）"
+          fi
+
+          if [ -n "$ADHOC_APS" ]; then
+            cat > "$ENT_DIR/HBuilder-Hello-adhoc.entitlements" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>aps-environment</key>
+            <string>${ADHOC_APS}</string>
+          </dict>
+          </plist>
+          EOF
+            echo "ENTITLEMENTS_ADHOC=HBuilder-Hello/HBuilder-Hello-adhoc.entitlements" >> "$GITHUB_ENV"
+            echo "✅ Ad Hoc entitlements 已生成（aps-environment=${ADHOC_APS}）"
+          else
+            echo "ENTITLEMENTS_ADHOC=" >> "$GITHUB_ENV"
+            echo "ℹ️ Ad Hoc 描述文件未授予 aps-environment，ad-hoc 包不含推送权限"
           fi
         shell: bash
 
@@ -878,10 +954,19 @@ jobs:
               PROFILE="${PROFILE_UUID}"
               OPTS="ExportOptions-app-store.plist"
               SUFFIX="appstore"
+              ENTITLEMENTS="${ENTITLEMENTS_APPSTORE:-}"
             else
               PROFILE="${PROFILE_UUID_ADHOC}"
               OPTS="ExportOptions-ad-hoc.plist"
               SUFFIX="adhoc"
+              ENTITLEMENTS="${ENTITLEMENTS_ADHOC:-}"
+            fi
+            SIGN_ARGS=()
+            if [ -n "$ENTITLEMENTS" ]; then
+              SIGN_ARGS+=("CODE_SIGN_ENTITLEMENTS=${ENTITLEMENTS}")
+              echo "签名 entitlements: $ENTITLEMENTS"
+            else
+              echo "::warning::本次 $METHOD 未注入 entitlements（产物不含推送权限）"
             fi
             echo "========== Archive ($METHOD) =========="
             (cd sdk-root && xcodebuild archive \
@@ -895,7 +980,8 @@ jobs:
               DEVELOPMENT_TEAM="${IOS_TEAM_ID}" \
               PROVISIONING_PROFILE="${PROFILE}" \
               PROVISIONING_PROFILE_SPECIFIER="${IOS_PROFILE_SPECIFIER}" \
-              ASSETCATALOG_COMPILER_APPICON_NAME="AppIcon" 2>&1 | tee "../xcodebuild-archive-${METHOD}.log")
+              ASSETCATALOG_COMPILER_APPICON_NAME="AppIcon" \
+              "${SIGN_ARGS[@]}" 2>&1 | tee "../xcodebuild-archive-${METHOD}.log")
             echo "========== Export ($METHOD) =========="
             mkdir -p "ipa-export-${METHOD}"
             xcodebuild -exportArchive \
@@ -1139,6 +1225,33 @@ jobs:
             echo "::error::MobileVLCKit.framework 未嵌入 IPA；iOS 全部监控流为 H265 TS/FMP4，缺该内核必然无法播放"
             fail=1
           fi
+
+          echo ""
+          echo "========== 6.5 推送权限 aps-environment =========="
+          for PUSH_IPA in ${{ inputs.oem_channel }}-*.ipa; do
+            [ -f "$PUSH_IPA" ] || continue
+            echo "--- $PUSH_IPA ---"
+            rm -rf /tmp/ipa-push
+            mkdir -p /tmp/ipa-push
+            unzip -q "$PUSH_IPA" -d /tmp/ipa-push
+            PUSH_APP=$(find /tmp/ipa-push/Payload -maxdepth 1 -name "*.app" -type d | head -1)
+            if [ -z "$PUSH_APP" ]; then
+              echo "::error::$PUSH_IPA 内未找到 .app"
+              fail=1
+              continue
+            fi
+            codesign -d --entitlements :- "$PUSH_APP" > /tmp/push-ent.plist 2>/dev/null || true
+            PUSH_APS=$(/usr/libexec/PlistBuddy -c 'Print :aps-environment' /tmp/push-ent.plist 2>/dev/null || true)
+            if [ -n "$PUSH_APS" ]; then
+              echo "✅ aps-environment=$PUSH_APS"
+            elif [ "${{ inputs.require_push }}" = "true" ]; then
+              echo "::error::$PUSH_IPA 缺少 aps-environment，远程推送不会生效（require_push=true）"
+              fail=1
+            else
+              echo "::warning::$PUSH_IPA 缺少 aps-environment，远程推送不会生效（require_push=false 仅告警）"
+            fi
+            rm -rf /tmp/ipa-push /tmp/push-ent.plist
+          done
 
           echo ""
           echo "========== 7. 参考信息（不作判定）=========="
